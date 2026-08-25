@@ -10,7 +10,8 @@ metadata:
   namespace: database
 type: Opaque
 stringData:
-  # CHANGE THESE CREDENTIALS FOR SECURITY
+  # Les clés portent exactement le nom des variables attendues par l'image
+  # officielle, ce qui permet un simple `envFrom` dans le Deployment.
   POSTGRES_USER: admin
   POSTGRES_PASSWORD: admin
   POSTGRES_DB: test
@@ -25,7 +26,7 @@ spec:
     - ReadWriteOnce
   resources:
     requests:
-      storage: 5Gi  # Minimal storage size
+      storage: 5Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -34,6 +35,11 @@ metadata:
   namespace: database
 spec:
   replicas: 1
+  # OBLIGATOIRE avec un PVC ReadWriteOnce : en RollingUpdate (le défaut), le
+  # nouveau pod tente de monter le volume encore détenu par l'ancien et reste
+  # bloqué en ContainerCreating indéfiniment.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: postgres
@@ -42,32 +48,65 @@ spec:
       labels:
         app: postgres
     spec:
+      terminationGracePeriodSeconds: 30
       containers:
         - name: postgres
-          image: postgres:16-alpine  # Lightweight alpine image
+          image: postgres:16-alpine
+          args:
+            # Réglages DEV UNIQUEMENT : nettement plus rapide en écriture, au
+            # prix de la durabilité en cas d'arrêt brutal de la machine.
+            - -c
+            - fsync=off
+            - -c
+            - full_page_writes=off
+            - -c
+            - max_connections=200
           ports:
-            - containerPort: 5432
+            - name: postgres
+              containerPort: 5432
+          envFrom:
+            - secretRef:
+                name: pg-secret
           env:
-            - name: POSTGRES_USER
-              valueFrom:
-                secretKeyRef:
-                  name: pg-secret
-                  key: POSTGRES_USER
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: pg-secret
-                  key: POSTGRES_PASSWORD
-            - name: POSTGRES_DB
-              valueFrom:
-                secretKeyRef:
-                  name: pg-secret
-                  key: POSTGRES_DB
+            # Sous-répertoire indispensable : le point de montage lui-même
+            # n'est pas un répertoire vide acceptable pour initdb.
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
           volumeMounts:
             - name: pg-storage
               mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          lifecycle:
+            preStop:
+              # SIGTERM déclenche un "smart shutdown" qui attend la fermeture
+              # de tous les clients, puis SIGKILL au bout du grace period :
+              # arrêt sale. SIGINT force un "fast shutdown" immédiat et propre.
+              exec:
+                command: ["sh", "-c", "kill -INT 1"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
       volumes:
         - name: pg-storage
           persistentVolumeClaim:
@@ -79,9 +118,15 @@ metadata:
   name: postgres-service
   namespace: database
 spec:
-  type: ClusterIP  # Internal cluster communication only
+  # ServiceLB (k3s) réserve le port 5555 sur le nœud ; l'agent Rancher Desktop
+  # le remappe automatiquement sur localhost. Le ClusterIP reste actif, donc
+  # postgres-service.database.svc.cluster.local:5555 fonctionne toujours.
+  type: LoadBalancer
   ports:
-    - port: 5555
+    - name: postgres
+      port: 5555
       targetPort: 5432
+      protocol: TCP
   selector:
     app: postgres
+  
